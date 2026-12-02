@@ -13,11 +13,30 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+# The sandboxed suite runs on a copy of the clone (sandbox.copy_tree), so nothing it writes
+# reaches the files host git reads. As a second line of defence, every git on the host also
+# switches off what would execute code planted in a work tree: hooks, a filesystem monitor, and
+# the check of nested repositories, whose own .git/config can define filters git would run.
+# core.quotePath=false makes git print paths as they are: quoted, "caf\303\251.py" is a name
+# neither the model nor read_file can use.
+HOST_GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.ignoreSubmodules=all",
+            "-c", "core.quotePath=false"]
+# Paths DevPilot hands git are file names, never patterns: a file called "*.py" or "[ab].py"
+# must not match others, in a search or in what gets committed.
+GIT_ENV = {"GIT_LITERAL_PATHSPECS": "1"}
+
+
+def host_git(arguments: list[str]) -> list[str]:
+    """Return a git argument list with the host-safety settings inserted after "git"."""
+    return [*HOST_GIT, *arguments[1:]] if arguments[:1] == ["git"] else arguments
+
+
 def command(arguments: list[str], cwd: Path, timeout: int = 120, extra_env: dict[str, str] | None = None) -> str:
+    arguments = host_git(arguments)
     try:
         result = subprocess.run(
             arguments, cwd=cwd, text=True, capture_output=True, timeout=timeout, check=False,
-            env={**os.environ, **(extra_env or {})},
+            env={**os.environ, **GIT_ENV, **(extra_env or {})},
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise WorkspaceError(f"Could not run {' '.join(arguments)}: {error}") from error
@@ -96,39 +115,35 @@ def relevance(name: str, text: str, terms: set[str], issue_text: str) -> int:
     return path_score + sum(min(body.count(term), 8) for term in terms)
 
 
-def source_context(workspace: Path, issue_text: str, budget: int = 16_000, per_file: int = 12_000) -> str:
-    """Return the current contents of files the coder may be asked to rewrite.
+def relevant_paths(workspace: Path, issue_text: str, limit: int = 8, per_file: int = 50_000,
+                   max_files: int = 3_000, max_size: int = 1_000_000) -> list[str]:
+    """Return the tracked files most related to the issue, best first, as a starting hint.
 
-    The coder returns complete file replacements, so without the existing text it silently
-    deletes everything it did not think to write. In a repository larger than the budget the
-    selection decides whether the coder can see what it is editing, so files are ordered by
-    relevance to the issue rather than by the arbitrary order git lists them in. A well
-    written issue therefore needs no file paths: "add a Solarized Dark theme" surfaces the
-    theme directory and the module that registers themes on its own.
+    The model explores for itself; this only saves it the first few searches. Ranking is by
+    keyword relevance (see relevance), so "add a Solarized Dark theme" puts the theme directory
+    and the module that registers themes first without the issue naming a single path.
+
+    Bounded, because it runs before every plan: at most `max_files` files, only the first
+    `per_file` characters of each, files over `max_size` bytes (usually data) skipped, and
+    symlinks skipped so nothing outside the clone is read.
     """
     terms = keywords(issue_text)
-    candidates = []
-    for name in command(["git", "ls-files"], workspace).splitlines():
+    ranked = []
+    for name in command(["git", "ls-files"], workspace).splitlines()[:max_files]:
         path = workspace / name
-        if path.suffix.lower() not in SOURCE_SUFFIXES or not path.is_file():
+        if path.suffix.lower() not in SOURCE_SUFFIXES or path.is_symlink() or not path.is_file():
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            if path.stat().st_size > max_size:
+                continue
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read(per_file)
         except (OSError, UnicodeDecodeError):
             continue
-        if len(text) > per_file:
-            continue
-        candidates.append((-relevance(name, text, terms, issue_text), name, text))
-    sections, used = [], 0
-    for _, name, text in sorted(candidates):
-        # Headers count towards the budget, so the result never exceeds it and a caller that
-        # caps the prompt can never slice a file in half.
-        section = f"--- {name} ---\n{text}"
-        if used + len(section) + 2 > budget:
-            continue
-        sections.append(section)
-        used += len(section) + 2
-    return "\n\n".join(sections) if sections else "(no readable source files)"
+        score = relevance(name, text, terms, issue_text)
+        if score > 0:
+            ranked.append((-score, name))
+    return [name for _, name in sorted(ranked)[:limit]]
 
 
 def safe_target(workspace: Path, path_value: object) -> Path:
@@ -136,15 +151,14 @@ def safe_target(workspace: Path, path_value: object) -> Path:
     if not isinstance(path_value, str) or not path_value:
         raise WorkspaceError("Generated changes must carry a relative path.")
     root = workspace.resolve()
-    target = (workspace / path_value).resolve()
-    if root not in target.parents or ".git" in target.parts:
+    try:
+        target = (workspace / path_value).resolve()
+    except (OSError, ValueError) as error:  # a NUL byte, or a name the filesystem refuses
+        raise WorkspaceError(f"Unsafe generated path rejected: {path_value!r}") from error
+    # Compared without case: macOS filesystems ignore it, so .GIT opens the real .git.
+    if root not in target.parents or ".git" in (part.lower() for part in target.relative_to(root).parts):
         raise WorkspaceError(f"Unsafe generated path rejected: {path_value}")
     return target
-
-
-# Above this size an existing file may only be changed by an anchored edit. Small files can be
-# rewritten safely; reproducing a large one verbatim is where small models corrupt code.
-REWRITE_LIMIT = 3_000
 
 
 def loose_span(original: str, find: str) -> tuple[int, int] | None:
@@ -211,15 +225,14 @@ def reindent(replace: str, find: str, block: str) -> str:
 def resolve(workspace: Path, change: dict) -> tuple[str, str]:
     """Return the path and final text for one change, without writing anything.
 
-    A change is either a whole file ("content") or an edit ("find"/"replace"). The edit form
-    exists because reproducing a large file verbatim to alter two lines is the single least
-    reliable thing a small model does: it drops imports, reflows code, and silently truncates.
-    An edit asks it only for the fragment it is changing, so the rest of the file cannot be
-    damaged. The anchor must identify exactly one place, so a stale or invented anchor is a
-    rejected reply rather than an edit applied in the wrong place.
+    Used by the edit tools (tools.edit_file, tools.create_file). A change is either a new file
+    ("content") or an anchored edit ("find"/"replace"). Edits exist because reproducing a large
+    file verbatim to alter two lines is the least reliable thing a model does: it drops imports,
+    reflows code, and silently truncates. An edit carries only the fragment it changes, so the rest
+    of the file cannot be damaged. The anchor must identify exactly one place, so a stale or
+    invented anchor is refused rather than applied in the wrong place.
 
-    Error messages are phrased to complete "the reply was rejected because ...", since they are
-    fed back to the model on its next attempt.
+    Error messages go back to the model as the tool's result, so it can correct the call.
     """
     target = safe_target(workspace, change.get("path"))
     name = str(change["path"])
@@ -256,46 +269,14 @@ def resolve(workspace: Path, change: dict) -> tuple[str, str]:
         raise WorkspaceError(f"the change to {name} has neither content nor an edit")
     if len(content.encode()) > 100_000:
         raise WorkspaceError(f"the content for {name} exceeds 100 KB")
-    if target.is_file() and target.stat().st_size > REWRITE_LIMIT:
-        raise WorkspaceError(
-            f"{name} already exists and is too large to rewrite whole; change it with a find/replace edit"
-        )
+    if target.exists():
+        # Rewriting a whole file to change a few lines is where models drop imports and truncate
+        # code, so an existing file is only ever changed by an anchored edit.
+        raise WorkspaceError(f"{name} already exists; change it with an edit instead")
     # Models routinely drop the final newline, which every diff then flags on the new file.
     if content and not content.endswith("\n"):
         content += "\n"
     return name, content
-
-
-def problem(workspace: Path, changes: object) -> str | None:
-    """Return why a set of changes cannot be applied, or None if every one resolves cleanly."""
-    if not isinstance(changes, list) or not 1 <= len(changes) <= 8:
-        return "it must contain between 1 and 8 changes"
-    for change in changes:
-        try:
-            resolve(workspace, change if isinstance(change, dict) else {})
-        except (WorkspaceError, OSError, UnicodeDecodeError) as error:
-            return str(error)
-    return None
-
-
-def applicable(workspace: Path, changes: object) -> bool:
-    """Report whether every change could be applied, so a bad reply is retried, not applied."""
-    return problem(workspace, changes) is None
-
-
-def apply_changes(workspace: Path, changes: list[dict]) -> list[str]:
-    if not 1 <= len(changes) <= 8:
-        raise WorkspaceError("DevPilot accepts between 1 and 8 generated file changes per run.")
-    # Resolved in full before anything is written, so a bad entry cannot leave the clone
-    # half-modified with earlier files already overwritten.
-    resolved = [resolve(workspace, change) for change in changes]
-    changed: list[str] = []
-    for name, text in resolved:
-        target = safe_target(workspace, name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        changed.append(name)
-    return changed
 
 
 def create_branch(workspace: Path, branch: str) -> None:
@@ -320,53 +301,26 @@ def changed_files(workspace: Path, paths: list[str] | None = None) -> str:
 SKIPPED = "Verification skipped: {}. This draft PR carries no test signal; review the diff manually."
 
 
-def usable(arguments: list[str], workspace: Path) -> bool:
-    """Probe whether a verification toolchain is actually installed and runnable here."""
-    try:
-        command(arguments, workspace, timeout=60)
-    except WorkspaceError:
-        return False
-    return True
+def verify(workspace: Path, cache_key: str | None = None) -> str:
+    """Run the repository's own tests in a container; never model-provided shell text.
 
+    The tests are the repository's code, so they only ever run in the sandbox. Without a usable
+    container runtime they are skipped, never run on the host, where they would have the user's
+    environment, files and credentials.
 
-def verify(workspace: Path) -> str:
-    """Run only fixed, locally discovered test commands; never model-provided shell text.
-
-    Prefers a container, where dependencies can be installed safely and the suite cannot
-    reach the host. Without a container runtime it falls back to already-installed host
-    tooling, which cannot install anything and so usually skips.
-
-    A missing toolchain is an environment gap, not a defect in the generated change, so it
-    is reported as a skip instead of a failure that would trigger a pointless debug pass.
+    A missing runtime is an environment gap, not a defect in the generated change, so it is
+    reported as a skip instead of a failure that would trigger a pointless debug pass.
     """
     command(["git", "diff", "--check"], workspace)
     if sandbox.available():
         try:
-            return sandbox.verify(workspace, os.getuid(), os.getgid())
+            return sandbox.verify(workspace, os.getuid(), os.getgid(), cache_key)
         except sandbox.SandboxUnavailable as error:
             # The change was never executed, so this is a skip, not a failing suite.
             return SKIPPED.format(f"sandboxed verification did not run — {error}")
     if sandbox.installed():
         return SKIPPED.format("Docker is installed but its daemon is not responding")
-    if (workspace / "pyproject.toml").exists() or (workspace / "pytest.ini").exists():
-        if not usable(["python3", "-m", "pytest", "--version"], workspace):
-            return SKIPPED.format("pytest is not installed")
-        return command(["python3", "-m", "pytest", "-q"], workspace)
-    if (workspace / "package.json").exists():
-        if not usable(["npm", "--version"], workspace):
-            return SKIPPED.format("npm is not installed")
-        if not (workspace / "node_modules").is_dir():
-            return SKIPPED.format("JavaScript dependencies are not installed (no node_modules)")
-        return command(["npm", "test", "--", "--watch=false"], workspace)
-    if (workspace / "go.mod").exists():
-        if not usable(["go", "version"], workspace):
-            return SKIPPED.format("Go is not installed")
-        return command(["go", "test", "./..."], workspace)
-    if (workspace / "Cargo.toml").exists():
-        if not usable(["cargo", "--version"], workspace):
-            return SKIPPED.format("Cargo is not installed")
-        return command(["cargo", "test"], workspace)
-    return "No supported test configuration found; whitespace validation passed."
+    return SKIPPED.format("Docker is not installed, and the tests never run outside a container")
 
 
 def commit_and_push(workspace: Path, branch: str, message: str, github_token: str, paths: list[str]) -> None:

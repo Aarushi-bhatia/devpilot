@@ -17,6 +17,7 @@ from devpilot.github import GitHubClient, GitHubError, Issue
 from devpilot.models import Run, RunState
 from devpilot.orchestrator import LiveOrchestrator
 from devpilot.store import RunStore
+from devpilot.workspace import command
 
 ISSUE = Issue(title="Add a LICENSE file", body="Add MIT.", url="https://example.invalid/1")
 
@@ -42,14 +43,13 @@ def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **behaviour) -> tuple
     def fake_clone(url, destination, token):
         destination.mkdir(parents=True)
         (destination / "README.md").write_text("seed\n")
+        command(["git", "init", "--initial-branch", "main"], destination)  # a real clone is a repository
 
     for name, replacement in {
         "clone": fake_clone,
         "repository_snapshot": lambda workspace: "Files:\nREADME.md",
-        "source_context": lambda workspace, text: "--- README.md ---\nseed",
         "create_branch": lambda workspace, branch: None,
-        "apply_changes": lambda workspace, changes: [change["path"] for change in changes],
-        "verify": behaviour.get("verify", lambda workspace: "Sandboxed tests passed"),
+        "verify": behaviour.get("verify", lambda workspace, cache_key=None: "Sandboxed tests passed"),
         "changed_files": lambda workspace, paths=None: "M LICENSE",
         "diff": lambda workspace, paths: "+MIT",
         "default_branch": lambda workspace: "main",
@@ -61,9 +61,9 @@ def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **behaviour) -> tuple
     agent.store = RunStore(tmp_path / "runs.sqlite3")
     agent.on_event = events.append
     agent.github = FakeGitHub()
-    agent.github_token, agent.openrouter_key, agent.workspaces = "t", "k", workspace_root
-    monkeypatch.setattr(agent, "_plan", lambda issue, snapshot, sources, rejected=None: [f"step {len(rejected or [])}", "step b"])
-    monkeypatch.setattr(agent, "_changes", lambda *a, **k: [{"path": "LICENSE", "content": "MIT"}])
+    agent.github_token, agent.api_key, agent.workspaces = "t", "k", workspace_root
+    monkeypatch.setattr(agent, "_plan", lambda workspace, issue, snapshot, rejected=None: [f"step {len(rejected or [])}", "step b"])
+    monkeypatch.setattr(agent, "_implement", lambda *a, **k: ["LICENSE"])
     monkeypatch.setattr(agent, "_review", behaviour.get(
         "review", lambda issue, patch, verification: {"verdict": "approve", "summary": "Fine.", "findings": []}))
     return agent, agent.github, events
@@ -199,62 +199,65 @@ def test_a_trickling_response_is_abandoned_at_the_deadline(monkeypatch: pytest.M
     import time as clock
     import urllib.request as request_module
 
-    from devpilot.openrouter import OpenRouterError, post
+    from devpilot.llm import LLMError, post
 
     monkeypatch.setattr(request_module, "urlopen", lambda *a, **k: clock.sleep(30))
     started = clock.monotonic()
-    with pytest.raises(OpenRouterError, match="did not respond within"):
+    with pytest.raises(LLMError, match="did not respond within"):
         post(request_module.Request("https://example.invalid"), deadline=1)
     assert clock.monotonic() - started < 5, "the caller must not wait for the abandoned request"
+
+
+def has_changes(response: dict) -> bool:
+    """A reply shape for exercising json_call's validation retry."""
+    return isinstance(response.get("changes"), list) and bool(response["changes"])
 
 
 def test_a_wrongly_shaped_reply_is_retried_rather_than_ending_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A reply that parses but carries the wrong keys used to kill a run on the first draw."""
-    from devpilot import openrouter
-    from devpilot.orchestrator import valid_changes
-
+    from devpilot import llm
+    
     replies = iter([
         '{"files": []}',                                        # wrong key
         '{"changes": "a string, not a list"}',                  # wrong type
         '{"changes":[{"path":"a.py","content":"x"}]}',          # correct
     ])
-    monkeypatch.setattr(openrouter, "complete", lambda *a, **k: next(replies))
-    result = openrouter.json_call("k", "s", "p", shape=valid_changes)
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: next(replies))
+    result = llm.json_call("k", "s", "p", shape=has_changes)
     assert result["changes"] == [{"path": "a.py", "content": "x"}]
 
 
 def test_shape_failures_eventually_give_up_with_a_useful_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    from devpilot import openrouter
-    from devpilot.orchestrator import valid_changes
-
-    monkeypatch.setattr(openrouter, "complete", lambda *a, **k: '{"summary": "done"}')
-    with pytest.raises(openrouter.OpenRouterError, match="did not match the requested shape"):
-        openrouter.json_call("k", "s", "p", shape=valid_changes)
+    from devpilot import llm
+    
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: '{"summary": "done"}')
+    with pytest.raises(llm.LLMError, match="did not match the requested shape"):
+        llm.json_call("k", "s", "p", shape=has_changes)
 
 
 def test_a_null_content_reply_is_retried_rather_than_crashing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reasoning models leave content null; that used to surface as an AttributeError."""
-    from devpilot import openrouter
+    from devpilot import llm
 
     replies = iter([
         {"choices": [{"message": {"content": None}}]},                       # null content
         {"choices": [{"message": {"content": "", "reasoning": "  "}}]},      # empty both
         {"choices": [{"message": {"content": '{"plan":["a","b"]}'}}]},       # usable
     ])
-    monkeypatch.setattr(openrouter, "post", lambda request, deadline, **_: next(replies))
-    assert openrouter.json_call("k", "s", "p")["plan"] == ["a", "b"]
+    monkeypatch.setattr(llm, "post", lambda request, deadline, **_: next(replies))
+    assert llm.json_call("k", "s", "p")["plan"] == ["a", "b"]
 
 
 def test_output_is_read_from_reasoning_when_content_is_null(monkeypatch: pytest.MonkeyPatch) -> None:
-    from devpilot import openrouter
+    from devpilot import llm
 
     monkeypatch.setattr(
-        openrouter, "post",
+        llm, "post",
         lambda request, deadline, **_: {"choices": [{"message": {"content": None, "reasoning": '{"plan":["a","b"]}'}}]},
     )
-    assert openrouter.json_call("k", "s", "p")["plan"] == ["a", "b"]
+    assert llm.json_call("k", "s", "p")["plan"] == ["a", "b"]
 
 
 def test_a_rate_limit_fails_immediately_instead_of_burning_more_quota(
@@ -263,7 +266,7 @@ def test_a_rate_limit_fails_immediately_instead_of_burning_more_quota(
     """Every model shares one account quota, so rotating to the next cannot help."""
     import urllib.error
 
-    from devpilot import openrouter
+    from devpilot import llm
 
     calls = []
 
@@ -271,17 +274,17 @@ def test_a_rate_limit_fails_immediately_instead_of_burning_more_quota(
         calls.append(1)
         raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
 
-    monkeypatch.setattr(openrouter.urllib.request, "urlopen", refuse)
-    with pytest.raises(openrouter.RateLimited, match="daily quota"):
-        openrouter.json_call("k", "s", "p")
+    monkeypatch.setattr(llm.urllib.request, "urlopen", refuse)
+    with pytest.raises(llm.RateLimited, match="daily quota"):
+        llm.json_call("k", "s", "p")
     assert len(calls) == 1, "a rate limit must not be retried across models"
 
 
 def test_progress_names_each_model_and_how_it_answered(monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow run must read as work in progress: which model, which attempt, what happened."""
-    from devpilot import openrouter
+    from devpilot import llm
 
-    replies = iter([openrouter.OpenRouterError("OpenRouter did not respond within 120s"), '{"plan":["a","b"]}'])
+    replies = iter([llm.LLMError("OpenRouter did not respond within 120s"), '{"plan":["a","b"]}'])
 
     def fake_complete(*args, **kwargs):
         reply = next(replies)
@@ -289,20 +292,20 @@ def test_progress_names_each_model_and_how_it_answered(monkeypatch: pytest.Monke
             raise reply
         return reply
 
-    monkeypatch.setattr(openrouter, "complete", fake_complete)
+    monkeypatch.setattr(llm, "complete", fake_complete)
     lines: list[str] = []
-    openrouter.json_call("k", "s", "p", progress=lines.append)
-    assert lines[0].startswith("Asking nemotron") and "attempt 1/6" in lines[0]
-    assert "no response" in lines[1] and "trying the next model" in lines[1]
+    llm.json_call("k", "s", "p", progress=lines.append)
+    assert lines[0].startswith("Asking openrouter/free") and "attempt 1/6" in lines[0]
+    assert "no response" in lines[1] and "retrying" in lines[1]
     assert "attempt 2/6" in lines[2]
     assert lines[3].startswith("↳ answered in")
 
 
 def test_the_live_wait_is_always_cleared_after_each_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
     """A spinner left running would overwrite the approval prompt and the summary."""
-    from devpilot import openrouter
+    from devpilot import llm
 
-    replies = iter([openrouter.OpenRouterError("boom"), '{"plan":["a","b"]}'])
+    replies = iter([llm.LLMError("boom"), '{"plan":["a","b"]}'])
 
     def fake_complete(*args, tick=None, **kwargs):
         tick(5.0)
@@ -311,9 +314,9 @@ def test_the_live_wait_is_always_cleared_after_each_attempt(monkeypatch: pytest.
             raise reply
         return reply
 
-    monkeypatch.setattr(openrouter, "complete", fake_complete)
+    monkeypatch.setattr(llm, "complete", fake_complete)
     ticks: list = []
-    openrouter.json_call("k", "s", "p", tick=ticks.append)
+    llm.json_call("k", "s", "p", tick=ticks.append)
     assert ticks == [5.0, None, 5.0, None]
 
 
@@ -342,7 +345,7 @@ def test_a_reply_that_skips_a_planned_file_is_rejected() -> None:
 
 
 def test_the_next_attempt_is_told_why_the_last_one_was_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    from devpilot import openrouter
+    from devpilot import llm
 
     prompts: list[str] = []
     replies = iter(['{"n": 1}', '{"n": 2}'])
@@ -356,8 +359,8 @@ def test_the_next_attempt_is_told_why_the_last_one_was_rejected(monkeypatch: pyt
             raise ValueError("step 2 of the approved plan changes screens.py, but the reply leaves it untouched")
         return True
 
-    monkeypatch.setattr(openrouter, "complete", fake_complete)
-    openrouter.json_call("k", "s", "base prompt", shape=shape)
+    monkeypatch.setattr(llm, "complete", fake_complete)
+    llm.json_call("k", "s", "base prompt", shape=shape)
     assert "rejected because" not in prompts[0]
     assert "rejected because step 2 of the approved plan changes screens.py" in prompts[1]
 
@@ -369,11 +372,11 @@ def test_review_concerns_trigger_exactly_one_revision(tmp_path: Path, monkeypatc
     ])
     agent, github, _ = build(tmp_path, monkeypatch, review=lambda issue, patch, verification: next(reviews))
     calls: list = []
-    monkeypatch.setattr(agent, "_changes", lambda *a, **k: calls.append(a) or [{"path": "LICENSE", "content": "MIT"}])
+    monkeypatch.setattr(agent, "_implement", lambda *a, **k: calls.append(k) or ["LICENSE"])
     run = agent.run("https://github.com/o/r", 1, lambda _: True)
     assert run.state is RunState.COMPLETED
     assert len(calls) == 2, "one implementation and one revision"
-    assert "screens.py not updated" in calls[1][5], "the revision is told what the review found"
+    assert "screens.py not updated" in calls[1]["feedback"], "the revision is told what the review found"
     assert run.review["verdict"] == "approve"
     assert "Complete now." in github.created[0][1]
 
@@ -382,7 +385,7 @@ def test_a_reviewer_that_is_never_satisfied_does_not_loop(tmp_path: Path, monkey
     stubborn = lambda issue, patch, verification: {"verdict": "concerns", "summary": "No.", "findings": ["no"]}
     agent, github, _ = build(tmp_path, monkeypatch, review=stubborn)
     calls: list = []
-    monkeypatch.setattr(agent, "_changes", lambda *a, **k: calls.append(a) or [{"path": "LICENSE", "content": "MIT"}])
+    monkeypatch.setattr(agent, "_implement", lambda *a, **k: calls.append(k) or ["LICENSE"])
     run = agent.run("https://github.com/o/r", 1, lambda _: True)
     assert run.state is RunState.COMPLETED and len(calls) == 2
     assert "Concerns raised" in github.created[0][1]
@@ -394,3 +397,20 @@ def test_the_verification_summary_keeps_the_test_tally() -> None:
     passed = "Sandboxed tests passed in python:3.12-slim:\n........\n381 passed in 12.30s"
     assert outcome(passed) == "Sandboxed tests passed in python:3.12-slim — 381 passed in 12.30s"
     assert outcome("Verification skipped: Docker is not running.") == "Verification skipped: Docker is not running."
+
+
+def test_an_already_resolved_issue_ends_without_approval_or_a_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, github, _ = build(tmp_path, monkeypatch)
+
+    def resolved(*args, **kwargs):
+        raise orchestrator_module.AlreadyResolved("README.md already has it")
+
+    monkeypatch.setattr(agent, "_plan", resolved)
+    asked = []
+    run = agent.run("https://github.com/o/r", 1, lambda r: asked.append(r) or True)
+    assert run.state is RunState.ALREADY_RESOLVED
+    assert "README.md already has it" in run.events[-1].message
+    assert asked == [] and github.created == []
+    assert "implementing" not in states(run)

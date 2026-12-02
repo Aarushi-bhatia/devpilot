@@ -52,5 +52,5 @@ class RunStore:
         return Run(
             id=raw["id"], repository_url=raw["repository_url"], issue_number=raw["issue_number"],
             state=RunState(raw["state"]), plan=raw["plan"], review=raw.get("review", {}),
-            events=events, created_at=raw["created_at"],
+            events=events, created_at=raw["created_at"], usage=raw.get("usage", {}),
         )

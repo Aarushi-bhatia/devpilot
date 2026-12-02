@@ -17,6 +17,7 @@ class RunState(StrEnum):
     REVIEWING = "reviewing"
     CREATING_DRAFT_PR = "creating_draft_pr"
     COMPLETED = "completed"
+    ALREADY_RESOLVED = "already_resolved"
     REJECTED = "rejected"
     FAILED = "failed"
 
@@ -40,6 +41,7 @@ class Run:
     plan: list[str] = field(default_factory=list)
     review: dict = field(default_factory=dict)
     events: list[Event] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)  # tokens used: {"prompt": n, "completion": n}
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def transition(self, state: RunState, message: str, detail: bool = False) -> Event:
