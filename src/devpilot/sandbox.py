@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -297,6 +298,14 @@ def verify(workspace: Path, uid: int, gid: int, cache_key: str | None = None, ti
     finally:
         remove(holder)
     output = output.strip()
+    installed, marker, tested = output.partition(TESTS_STARTED)
+    if marker and returncode not in (125, NO_RUNNER):
+        # The tests ran: from the marker on is their output. On a pass the install log is noise;
+        # on a failure its end stays, since an install that failed quietly (npm ERR!, a go mod
+        # download that could not reach its proxy) is often the cause of the failing tests.
+        installed, tested = installed.strip(), tested.strip()
+        output = (f"Install log (end):\n{installed[-INSTALL_TAIL:]}\n\nTest output:\n{tested}"
+                  if returncode and installed else tested)
     if returncode == 125:
         # Docker's own exit code for "the container never started": bad image, pull failure,
         # daemon gone. The generated change was never executed.
@@ -305,4 +314,14 @@ def verify(workspace: Path, uid: int, gid: int, cache_key: str | None = None, ti
         raise SandboxUnavailable("the repository's test dependencies could not be installed")
     if returncode:
         raise SandboxError(f"Sandboxed tests failed ({returncode}):\n{output[-6000:]}")
-    return f"Sandboxed tests passed in {image}:\n{output[-4000:]}"
+    return f"Sandboxed tests passed in {image}:\n{without_progress(output)[-4000:]}"
+
+
+# pytest's progress rows: "......F.s [ 37%]". On a pass they say nothing the tally does not.
+# Without -q each row starts with its test file: "tests/test_app.py ....   [ 50%]".
+PROGRESS_ROW = re.compile(r"(?:\S+\s+)?[.sxXEF]+\s*\[\s*\d+%\]")
+INSTALL_TAIL = 1_500  # characters of the install log kept beside failing tests
+
+
+def without_progress(output: str) -> str:
+    return "\n".join(line for line in output.splitlines() if not PROGRESS_ROW.fullmatch(line.strip())).strip()

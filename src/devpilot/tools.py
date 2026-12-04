@@ -10,6 +10,7 @@ crowd out everything else.
 
 from __future__ import annotations
 
+import codecs
 import difflib
 import os
 import re
@@ -74,6 +75,7 @@ def list_files(workspace: Path, path: str = "") -> str:
     New files count because the model creates some during a run; ignored ones do not, because
     verification installs dependencies into the clone and node_modules is not the repository.
     """
+    strings(path=path)
     where = directory(workspace, path)
     result = git(workspace, ["ls-files", "--cached", "--others", "--exclude-standard", "--", where or "."])
     if result.returncode:
@@ -85,6 +87,7 @@ def list_files(workspace: Path, path: str = "") -> str:
 
 def search(workspace: Path, pattern: str, path: str = "", ignore_case: bool = False) -> str:
     """Find lines matching a regular expression, as `path:line: text`."""
+    strings(pattern=pattern, path=path)
     if not pattern:
         raise ToolError("the search pattern is empty")
     where = directory(workspace, path, files=True)
@@ -211,7 +214,12 @@ def edit_file(workspace: Path, path: str, old_code: str, new_code: str) -> str:
         name, text = resolve(workspace, {"path": path, "find": old_code, "replace": new_code})
     except WorkspaceError as error:
         # resolve() words its reasons for its own find/replace reply format.
-        raise ToolError(str(error).replace("the find text", "old_code").replace("the anchor", "old_code")) from error
+        reason = str(error).replace("the find text", "old_code").replace("the anchor", "old_code")
+        kind = "ambiguous" if "times; it must match" in reason else "missing" if "does not appear" in reason else ""
+        if kind and target.is_file():
+            if hint := where_instead(target, old_code, kind):
+                reason = reason.rstrip(".") + "." + hint
+        raise ToolError(reason) from error
     before = target.read_text(encoding="utf-8")
     if text == before:
         # old_code differed from the file only in whitespace, and new_code is that same text.
@@ -223,6 +231,175 @@ def edit_file(workspace: Path, path: str, old_code: str, new_code: str) -> str:
     added = sum(1 for line in changes if line.startswith("+"))
     removed = sum(1 for line in changes if line.startswith("-"))
     return f"Edited {name} (+{added} −{removed} lines):\n{preview(before, text)}"
+
+
+READ_SPAN = re.compile(r"\(lines (\d+)–(\d+) of (\d+)\)")
+
+
+def read_span(result: str) -> tuple[range, int] | None:
+    """The lines a read_file result showed and the file's length, or None for an error or empty file.
+
+    Taken from the header, "a.py (lines 3–40 of 120)", which a repeated read's note quotes too.
+    """
+    match = READ_SPAN.search(result.split("\n", 1)[0])
+    if match is None:
+        return None
+    first, last, total = (int(group) for group in match.groups())
+    return range(first, last + 1), total
+
+
+# edit_file's refusals when old_code does not identify one place in the file (workspace.resolve's
+# wording, with "the find text"/"the anchor" turned into "old_code"). Only these show the model was
+# trying to change text it could not find; "nothing would change" shows the opposite.
+ANCHOR_MISSED = re.compile(r"^Error: old_code for .+ (does not appear in that file|matches \d+ times; it must match exactly once)")
+
+
+def anchor_missed(result: str) -> bool:
+    """Whether an edit_file result is a refusal because old_code was not found exactly once."""
+    return bool(ANCHOR_MISSED.match(result))
+
+
+MISS_LIMIT = 3  # edits in a row that miss their anchor in one file before it must be read again
+CLOSEST_LINES = 12  # lines of the nearest match shown when old_code is not found
+CLOSE_ENOUGH = 0.6  # similarity below which nothing in the file is offered as "closest"
+SCAN_LINES = 5_000  # files longer than this are not scanned for a near match
+COMPARE_WIDTH = 200  # characters of each line compared when looking for a near match
+HINT_LIMIT = 4_000  # characters of file text one hint may show
+NUMBERED = re.compile(r"^\s*\d+\t")
+
+
+def line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+SHOWN_STARTS = 10  # places listed for an old_code found more than once
+
+
+def listed(numbers: list[int], total: int | None = None) -> str:
+    """The first few line numbers, and how many more there are of `total` (default: all of them)."""
+    total = len(numbers) if total is None else total
+    shown = ", ".join(map(str, numbers[:SHOWN_STARTS]))
+    return shown + (f" and {total - SHOWN_STARTS} more" if total > SHOWN_STARTS else "")
+
+
+def where_instead(target: Path, old_code: str, kind: str) -> str:
+    """Point a failed anchor at real text, so the next attempt is not another guess.
+
+    "Copy it exactly" alone sent a model round fifteen times in a live run, until it gave up and
+    added a new section instead. `kind` is "ambiguous" (old_code is in the file more than once)
+    or "missing" (it is not). The work is bounded: an exact search, a whitespace-blind line
+    search, and a fuzzy search for old_code's first and last lines only, never a comparison of
+    every window of the file, which took minutes on long anchors.
+    """
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if kind == "ambiguous":
+        # Counted the way the edit counts them (str.count: in the text, not overlapping), so two
+        # on one line are two and "aa" in "aaaa" is two. Only the first few are located, with the
+        # line counted on from the previous match: locating a million matches from the start of
+        # the file each time took minutes.
+        total = text.count(old_code) if old_code else 0
+        if total < 2:
+            return ""
+        starts, line, previous, index = [], 1, 0, text.find(old_code)
+        while index != -1 and len(starts) < SHOWN_STARTS:
+            line += text.count("\n", previous, index)
+            starts.append(line)
+            previous, index = index, text.find(old_code, index + len(old_code))
+        return (f" It appears {total} times, starting at lines {listed(starts, total)}; add a neighbouring line "
+                "to old_code so it matches only one.")
+    raw = old_code.strip("\n").split("\n")
+    lines = text.removesuffix("\n").split("\n")
+    if len(lines) > SCAN_LINES:
+        return ""
+    bare = [line.strip() for line in lines]
+    # Only blamed on read_file's numbers when leaving them out would have matched: a data file
+    # can hold "1<tab>alice" lines of its own.
+    unnumbered = [NUMBERED.sub("", line, count=1) for line in raw]
+    if unnumbered != raw and (("\n".join(unnumbered) in text) or places(bare, [line.strip() for line in unnumbered])):
+        return " old_code includes read_file's line numbers; leave them out and copy only the text after the tab."
+    want = [line.strip() for line in raw]
+    # The text is there apart from spacing, more than once (once would have been accepted).
+    if same := places(bare, want):
+        return (f" Ignoring spacing it appears at lines {listed(same)}, more than once; copy it exactly from one "
+                "place, with a neighbouring line so it matches only one.")
+    found = nearest(bare, want)
+    if found is None:
+        return (f" Nothing in {target.name} is close to it: the text may not exist. Search for it, or read the file, "
+                "rather than guessing again.")
+    start, matched = found
+    count = min(len(want), CLOSEST_LINES)
+    start = max(start, matched - count + 1)  # a long anchor matched by its last line: keep that line in view
+    hint = " The closest text in the file is " + shown(lines, start, count)
+    block = "\n".join(lines[start:start + count])
+    if block and text.count(block) > 1:
+        # Copying lines that are in the file twice would fail again as "matches 2 times".
+        hint += " These lines appear more than once in the file; include a neighbouring line so old_code matches one."
+    return hint
+
+
+def places(bare: list[str], want: list[str]) -> list[int]:
+    """Line numbers where `want` starts, comparing lines without their spacing.
+
+    Only lines equal to want's first line are tried, so a long old_code costs one pass, not one
+    comparison of its whole length at every line of the file.
+    """
+    if not want:
+        return []
+    size, first = len(want), want[0]
+    return [start + 1 for start, line in enumerate(bare[:len(bare) - size + 1])
+            if line == first and bare[start:start + size] == want]
+
+
+def nearest(bare: list[str], want: list[str]) -> tuple[int, int] | None:
+    """Where old_code most likely starts and the line that matched, from its first or last
+    non-blank line; None if nowhere is close."""
+    keys = [(offset, line) for offset, line in enumerate(want) if line]
+    if not keys:
+        return None
+    candidates = [line[:COMPARE_WIDTH] for line in bare]
+    for offset, key in (keys[0], keys[-1]):
+        if (index := closest_line(key[:COMPARE_WIDTH], candidates)) is not None:
+            return max(0, index - offset), index
+    return None
+
+
+def closest_line(key: str, candidates: list[str]) -> int | None:
+    """The index of the line most like `key`, if any reaches CLOSE_ENOUGH.
+
+    difflib.get_close_matches is not used: its matcher treats characters frequent in a line of
+    200 or more as junk, so a repetitive paragraph never matches itself with one word changed.
+    The cheap upper bounds skip most lines before the full comparison.
+    """
+    matcher = difflib.SequenceMatcher(autojunk=False)
+    matcher.set_seq2(key)
+    best, score = None, CLOSE_ENOUGH
+    for index, candidate in enumerate(candidates):
+        matcher.set_seq1(candidate)
+        if matcher.real_quick_ratio() >= score and matcher.quick_ratio() >= score and (ratio := matcher.ratio()) > score:
+            best, score = index, ratio
+            if ratio == 1.0:
+                break
+    return best
+
+
+def shown(lines: list[str], start: int, count: int) -> str:
+    """Lines numbered as read_file numbers them, whole, so they can be copied; cut short, said so."""
+    out, used = [], 0
+    for number in range(start + 1, min(len(lines), start + count) + 1):
+        line = lines[number - 1]
+        if used + len(line) > HINT_LIMIT:
+            out.append(f"… line {number} is too long to show here; read_file it to copy it whole.")
+            break
+        out.append(f"{number}\t{line}")
+        used += len(line)
+    last = start + len([line for line in out if not line.startswith("…")])
+    if last == start:  # not even the first line fits
+        return f"at line {start + 1}, which is too long to show here; read_file it to copy it whole."
+    return (f"lines {start + 1}–{last}:\n" + "\n".join(out) +
+            "\nCopy old_code from these lines, without the line numbers and the tab after them.")
 
 
 def create_file(workspace: Path, path: str, content: str) -> str:
@@ -244,12 +421,86 @@ def create_file(workspace: Path, path: str, content: str) -> str:
     return f"Created {name} ({text.count(chr(10))} lines)."
 
 
+def relative(workspace: Path, path: object) -> str | None:
+    """The repository-relative form of a path the model gave, or None if it is unsafe."""
+    try:
+        return safe_target(workspace, path).relative_to(workspace.resolve()).as_posix()
+    except (WorkspaceError, ValueError):
+        return None
+
+
+def siblings(workspace: Path, path: str) -> list[str]:
+    """Files of the same kind beside `path` (same folder, same extension), as relative paths.
+
+    A new file is far more often wrong in format than in content: a theme written as `key = value`
+    where every other theme uses `$name: value;`. Its siblings are the format to copy.
+    """
+    try:
+        target = safe_target(workspace, path)
+    except WorkspaceError:
+        return []
+    if not target.suffix or not target.parent.is_dir():
+        return []
+    root = workspace.resolve()
+    try:
+        found = [entry for entry in target.parent.iterdir()
+                 if entry != target and not entry.name.startswith(".") and not entry.is_symlink()
+                 and entry.suffix.lower() == target.suffix.lower() and entry.is_file()]
+    except OSError:
+        return []
+    return sorted(entry.relative_to(root).as_posix() for entry in found)
+
+
+def unread_example(workspace: Path, path: str, read: Collection[str]) -> str | None:
+    """A sibling the model should read before creating `path`, or None if it has read one already.
+
+    Enforced rather than asked for: a prompt saying "read a file of the same kind first" was
+    skipped in a live run, and the new theme came out in a format the app cannot load.
+    """
+    # Only files read_file can show: a sibling it refuses (latin-1, binary) would otherwise
+    # block the new file for the whole run, since a failed read never counts as reading it.
+    found = [sibling for sibling in siblings(workspace, path) if is_text(workspace / sibling)]
+    if not found or any(sibling.lower() in {name.lower() for name in read} for sibling in found):
+        return None
+    return found[0]
+
+
+def is_text(target: Path, sample: int = 8_192) -> bool:
+    """Whether a file decodes as UTF-8, judged on its start; a character cut at the end is fine."""
+    try:
+        with target.open("rb") as handle:
+            data = handle.read(sample)
+        codecs.getincrementaldecoder("utf-8")().decode(data, final=False)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return True
+
+
 def plural(count: int, word: str, many: str = "") -> str:
     return f"{count} {word if count == 1 else many or word + 's'}"
 
 
 # Exactly the note capped() appends, so a file or match that merely resembles it is counted as
 # one, not read as a number.
+ALREADY_READ = "Already read at step"
+REREAD = (ALREADY_READ + " {step}: {header}. Nothing in those lines has changed, and that text is still above "
+          "in this conversation. Use it, read a different range, or move on.")
+# From the second repeat read in a conversation on. Live planning runs re-read one 45-line file four to six
+# times after the note above, each a turn that resent the whole conversation, until the tool calls
+# ran out. Starts like REREAD, so the progress line reads the same.
+REREAD_AGAIN = (ALREADY_READ + " {step}: {header}. That is {count} repeat reads of files you already have, and "
+                "nothing in {path} has changed: that text is still above. Do not read it again. Act on what you "
+                "know: read a file you have not seen yet, or call {finish} if you have enough.")
+REREAD_FIRST = ("Error: {count} edits to {path} in a row could not find their old_code. Read the part of {path} "
+                "you are changing with read_file before editing it again; do not add new text elsewhere instead.")
+# In a live run the plan said "add a test to tests/test_app_ui.py"; the model made a new test file
+# instead, was sent back to the planned one, and added the same test there too.
+NOT_PLANNED = ("Error: the approved plan does not create {path}. New files: {allowed}. Put this change in "
+               "the file the plan names for it, with edit_file.")
+
+CREATE_FIRST = ("Error: before creating {path}, read {example}, an existing {suffix} file in the same folder, "
+                "and write the new file in exactly its format: the same syntax, structure and naming.")
+
 CAP_NOTE = re.compile(r"… (\d+) more \w+ not shown; narrow the path or pattern\.")
 
 
@@ -287,6 +538,8 @@ def describe(name: str, arguments: object, result: str) -> str:
     if result.startswith(("Error:", "Not run:")):
         reason = result.split(":", 1)[1].strip().splitlines()[0] if ":" in result else result
         return f"{action} ✗ {reason[:90]}"
+    if result.startswith(ALREADY_READ):
+        return f"{action} again — {result.split(':', 1)[0].lower()}"
     if name == "list_files":
         return f"{action} → " + ("no files" if result.startswith("No files") else plural(shown_and_hidden(result), "file"))
     if name == "search":

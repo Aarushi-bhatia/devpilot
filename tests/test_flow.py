@@ -65,7 +65,7 @@ def build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **behaviour) -> tuple
     monkeypatch.setattr(agent, "_plan", lambda workspace, issue, snapshot, rejected=None: [f"step {len(rejected or [])}", "step b"])
     monkeypatch.setattr(agent, "_implement", lambda *a, **k: ["LICENSE"])
     monkeypatch.setattr(agent, "_review", behaviour.get(
-        "review", lambda issue, patch, verification: {"verdict": "approve", "summary": "Fine.", "findings": []}))
+        "review", lambda issue, patch, verification, **k: {"verdict": "approve", "summary": "Fine.", "findings": []}))
     return agent, agent.github, events
 
 
@@ -125,7 +125,7 @@ def test_a_failed_review_does_not_discard_a_verified_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Losing the reviewer must not throw away work whose tests already passed."""
-    def exploding_review(issue, patch, verification):
+    def exploding_review(issue, patch, verification, **k):
         raise RuntimeError("router unavailable")
 
     agent, github, _ = build(tmp_path, monkeypatch, review=exploding_review)
@@ -370,7 +370,7 @@ def test_review_concerns_trigger_exactly_one_revision(tmp_path: Path, monkeypatc
         {"verdict": "concerns", "summary": "Registration missing.", "findings": ["screens.py not updated"]},
         {"verdict": "approve", "summary": "Complete now.", "findings": []},
     ])
-    agent, github, _ = build(tmp_path, monkeypatch, review=lambda issue, patch, verification: next(reviews))
+    agent, github, _ = build(tmp_path, monkeypatch, review=lambda issue, patch, verification, **k: next(reviews))
     calls: list = []
     monkeypatch.setattr(agent, "_implement", lambda *a, **k: calls.append(k) or ["LICENSE"])
     run = agent.run("https://github.com/o/r", 1, lambda _: True)
@@ -382,7 +382,7 @@ def test_review_concerns_trigger_exactly_one_revision(tmp_path: Path, monkeypatc
 
 
 def test_a_reviewer_that_is_never_satisfied_does_not_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stubborn = lambda issue, patch, verification: {"verdict": "concerns", "summary": "No.", "findings": ["no"]}
+    stubborn = lambda issue, patch, verification, **k: {"verdict": "concerns", "summary": "No.", "findings": ["no"]}
     agent, github, _ = build(tmp_path, monkeypatch, review=stubborn)
     calls: list = []
     monkeypatch.setattr(agent, "_implement", lambda *a, **k: calls.append(k) or ["LICENSE"])

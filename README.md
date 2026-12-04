@@ -46,8 +46,12 @@ The model is not handed a fixed set of files. It investigates the repository wit
 step names a file that exists or says it creates one. Nothing is written until you approve.
 
 Once approved, it implements the plan with `edit_file` (replace code that appears exactly once) and
-`create_file` (new files only). Edits tolerate indentation slips but never land in the wrong place,
-and finishing is refused until every planned file has been changed.
+`create_file` (only the new files the plan names). A new file is refused until the model has read an
+existing file of the same kind, whose format it must follow. Edits tolerate indentation slips but never land in the
+wrong place, and finishing is refused until every planned file has been changed — or, if reading it
+showed no change is needed, skipped with a reason that the review and the pull request both show.
+An edit that only adds comments to a planned file, while the real change is elsewhere, is undone
+and refused: the file must get a real change or be skipped.
 
 ## Features
 
@@ -56,7 +60,8 @@ and finishing is refused until every planned file has been changed.
 - **Anchored edits** — existing files are changed in place, never regenerated
 - **Sandboxed tests** in Docker on a copy of the repository, without your environment, your
   credentials, your files, or the clone that git on the host reads
-- **Self-correction** — one debugging pass on failing or hanging tests, one revision on review concerns
+- **Self-correction** — one debugging pass on failing or hanging tests (pointed at the tests it wrote
+  when those are what fail), one revision on review concerns
 - **Token limit per run**, with the count shown after each phase and saved in the run history
 - **OpenAI or OpenRouter**, switched with one setting
 - **Full run history** in SQLite, with a live, readable progress display
@@ -105,6 +110,26 @@ devpilot history
 devpilot show <run-id>
 devpilot clean
 ```
+
+## Evaluations
+
+Unit tests use a scripted model, so they show the code follows its rules but not what a real
+model does with them. `devpilot eval` runs fixed issues from [evals/cases.toml](evals/cases.toml)
+against the real model, on a pinned commit, approves each plan automatically, and checks the
+result. Nothing is pushed and no pull request is opened.
+
+```bash
+devpilot eval                          # every case
+devpilot eval --case level-in-header   # one case
+devpilot eval --case level-in-header --repeat 3   # the model can answer differently each time
+```
+
+Every case checks the expected outcome, a token ceiling, and that no file had more than three
+failed edits in a row. A finished change must also pass its tests and contain no edits that change
+no behaviour, no weakened tests and no secrets. Cases can add their own checks: files that must
+or must not change, text a file must contain, and new files that must follow the format of the
+files beside them. Each case costs a real run's tokens (about 100,000–350,000); results are
+saved under `~/.dev-pilot/evals/`.
 
 ## Settings
 

@@ -173,3 +173,26 @@ def test_a_root_level_file_in_the_plan_must_be_changed() -> None:
 def test_a_verb_before_the_path_gets_a_clear_reason(workspace: Path) -> None:
     with pytest.raises(ValueError, match='start with the path, then a colon: "themes/x.tcss: create'):
         plan_problems(workspace, {"plan": ["create themes/x.tcss: the light theme"]})
+
+
+# The first evaluation: "shown next to the score" was answered with "the level is shown somewhere"
+
+def test_already_resolved_must_meet_every_specific_of_the_issue(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from devpilot.orchestrator import SUBMIT_PLAN
+    model = Model(turn(call("submit_plan", {"plan": ["screens.py: change it"]})))
+    monkeypatch.setattr(llm, "chat", model)
+    orchestrator, _ = planner()
+    orchestrator._plan(workspace, ISSUE, "")
+    task = " ".join(model.requests[0]["messages"][-1]["content"].split())
+    assert "for each part of the issue where it is already met" in task
+    assert "what it sits next to" in task and "the issue is not resolved: plan the change for that detail" in task
+    described = SUBMIT_PLAN["function"]["parameters"]["properties"]["already_resolved"]["description"]
+    assert "every specific it names" in described and "any detail differs, the work is needed" in described
+
+
+def test_after_a_rejection_the_resolved_wording_is_left_out(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = Model(turn(call("submit_plan", {"plan": ["screens.py: change it"]})))
+    monkeypatch.setattr(llm, "chat", model)
+    orchestrator, _ = planner()
+    orchestrator._plan(workspace, ISSUE, "", rejected=[(["screens.py: x"], "wrong file")])
+    assert "already met" not in model.requests[0]["messages"][-1]["content"]

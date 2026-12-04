@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -8,7 +9,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from .config import database_path, env_path, initialize, load_secrets, reclaimable, workspaces_dir
+from .config import database_path, env_path, home_dir, initialize, load_secrets, reclaimable, workspaces_dir
 from .llm import MAX_TOKENS, provider
 from .sandbox import remove
 from .models import Event, Run, RunState
@@ -84,7 +85,7 @@ def run(
         console.print("\n[bold]Implementation plan[/]")
         for number, step in enumerate(workflow_run.plan, 1):
             console.print(f"  {number}. {escape(step)}")
-        console.print("\n[dim]Nothing has been written yet. [y] approve  [r] re-plan  [N] reject[/]")
+        console.print("\n[dim]Nothing has been written yet. \\[y] approve  \\[r] re-plan  \\[N] reject[/]")
         try:
             answer = typer.prompt("Approve this plan? [y/r/N]", default="N", show_default=False).strip().lower()
             if answer.startswith("y"):
@@ -191,6 +192,92 @@ def clean(
     for path, _ in targets:
         remove(path)
     console.print(f"[green]Reclaimed {total / 1_000_000:.1f} MB.[/]")
+
+
+@app.command(name="eval")
+def evaluate(
+    case: list[str] = typer.Option(None, "--case", help="Run only this case; repeat for several."),
+    cases_file: Path = typer.Option(None, "--cases", help="A cases file other than evals/cases.toml."),
+    keep: bool = typer.Option(False, "--keep", help="Keep each case's clone to inspect afterwards."),
+    yes: bool = typer.Option(False, "--yes", help="Start without confirming the cost."),
+    repeat: int = typer.Option(1, "--repeat", min=1, max=10,
+                               help="Run each case this many times; the model can answer differently each time."),
+) -> None:
+    """Run the evaluation cases against the real model and check each result. Nothing is pushed."""
+    from . import evals  # only this command needs it
+
+    try:
+        service = provider()
+    except ValueError as error:
+        console.print(f"[red]{escape(str(error))}[/]")
+        raise typer.Exit(1)
+    secrets = load_secrets()
+    missing = [name for name in ("GITHUB_TOKEN", service.key) if not secrets.get(name)]
+    if missing:
+        console.print(f"[red]Missing {', '.join(missing)}.[/] Add them to [bold]{escape(str(env_path()))}[/].")
+        raise typer.Exit(1)
+    try:
+        selected = evals.load_cases(cases_file or evals.CASES)
+    except (OSError, ValueError, TypeError) as error:
+        console.print(f"[red]Could not read the cases: {escape(str(error))}[/]")
+        raise typer.Exit(1)
+    if case:
+        unknown = set(case) - {item.name for item in selected}
+        if unknown:
+            console.print(f"[red]No case named {', '.join(sorted(unknown))}.[/] "
+                          f"Cases: {', '.join(item.name for item in selected)}")
+            raise typer.Exit(1)
+        selected = [item for item in selected if item.name in case]
+    ceiling = sum(item.max_tokens for item in selected) * repeat
+    times = f", {repeat} times each" if repeat > 1 else ""
+    console.print(f"{len(selected)} case(s) with {service.label}{times}: {', '.join(item.name for item in selected)}.\n"
+                  f"Each is a full run against the real model: up to [bold]{ceiling:,}[/] tokens in all. "
+                  "Docker must be running for the tests. Nothing is pushed and no pull request is opened.")
+    if not yes and not typer.confirm("Start?", default=False):
+        raise typer.Exit(1)
+    home = home_dir() / "evals"
+    saved = evals.results_path(home)
+    results = []
+    runs = [(item, attempt) for item in selected for attempt in range(1, repeat + 1)]
+    for item, attempt in runs:
+        console.print(f"\n[bold]{item.name}[/]" + (f" [dim](run {attempt} of {repeat})[/]" if repeat > 1 else ""))
+        waiting = Waiting()
+        try:
+            result = evals.run_case(item, secrets, home, service.key,
+                                    on_event=lambda event: None if event.detail else display_event(event),
+                                    on_wait=waiting)
+        except KeyboardInterrupt:
+            raise  # stopping the session is the user's call; the results so far are already saved
+        except Exception as error:
+            result = evals.crashed(item, error)
+        finally:
+            waiting(None)
+        results.append(result)
+        evals.save(results, saved)  # after every case: the tokens spent so far are never lost
+        for check in result.checks:
+            mark = "[green]✓[/]" if check.passed else "[red]✗[/]" if check.required else "[yellow]![/]"
+            console.print(f"  {mark} {escape(check.name)}" + (f"  [dim]{escape(check.detail)}[/]" if check.detail else ""))
+        # Only a real run id names a clone; an empty one would name the workspaces folder itself.
+        if not keep and result.run_id:
+            remove(home / "workspaces" / result.run_id)
+    table = Table(title="Evaluation")
+    for column in ("Case", "Result", "Checks", "Tokens", "Time"):
+        table.add_column(column)
+    for result in results:
+        passed = sum(check.passed for check in result.checks)
+        table.add_row(result.case, "[green]pass[/]" if result.passed else "[red]fail[/]",
+                      f"{passed}/{len(result.checks)}", f"{result.tokens:,}", f"{result.seconds:.0f}s")
+    console.print()
+    console.print(table)
+    if repeat > 1:
+        # One run cannot tell a fix from luck when the model answers differently each time.
+        for item in selected:
+            mine = [result for result in results if result.case == item.name]
+            passed = sum(result.passed for result in mine)
+            colour = "green" if passed == len(mine) else "red" if passed == 0 else "yellow"
+            console.print(f"  {escape(item.name)}: [{colour}]{passed} of {len(mine)} passed[/]")
+    console.print(f"Saved to {escape(str(saved))}")
+    raise typer.Exit(0 if all(result.passed for result in results) else 1)
 
 
 if __name__ == "__main__":

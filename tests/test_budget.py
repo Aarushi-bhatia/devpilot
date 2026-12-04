@@ -99,7 +99,7 @@ def test_running_out_during_the_review_still_opens_the_verified_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The change already passed its tests; discarding it would waste what the limit protects."""
-    def review(issue, patch, verification):
+    def review(issue, patch, verification, **k):
         raise BudgetExceeded("over")
 
     agent, github, _ = build(tmp_path, monkeypatch, review=review)
@@ -116,7 +116,7 @@ def test_a_revision_cut_short_by_the_limit_is_undone_and_the_reviewed_change_shi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reviews = iter([{"verdict": "concerns", "summary": "Missing a case.", "findings": ["x"]}])
-    agent, github, _ = build(tmp_path, monkeypatch, review=lambda *a: next(reviews))
+    agent, github, _ = build(tmp_path, monkeypatch, review=lambda *a, **k: next(reviews))
 
     def implement(workspace, issue, plan, feedback="", already=frozenset(), changed=None):
         if not feedback:

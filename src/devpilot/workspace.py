@@ -62,6 +62,12 @@ def clone(url: str, destination: Path, github_token: str) -> None:
     command(["git", "clone", "--depth", "1", url, str(destination)], destination.parent, extra_env=github_auth(github_token))
 
 
+def check_out(workspace: Path, commit: str, github_token: str) -> None:
+    """Put a shallow clone at one commit, fetching it by id first, since a depth-1 clone holds only the tip."""
+    command(["git", "fetch", "--quiet", "--depth", "1", "origin", commit], workspace, extra_env=github_auth(github_token))
+    command(["git", "checkout", "--quiet", "--detach", commit], workspace)
+
+
 def default_branch(workspace: Path) -> str:
     return command(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], workspace).removeprefix("origin/")
 
@@ -293,9 +299,24 @@ def changed_files(workspace: Path, paths: list[str] | None = None) -> str:
     """Report modified and newly added files; plain diff --stat omits untracked additions.
 
     Scoped to the generated paths when given, so dependencies installed during verification
-    do not drown the review line in noise.
+    do not drown the review line in noise. One line, "a.py (modified), b.tcss (new)", because
+    it is shown in the progress display, where raw status codes read as noise.
     """
-    return command(["git", "status", "--short", "--"] + (paths or ["."]), workspace) or "No changes"
+    # -z: names arrive unquoted, so "new theme.tcss" is not shown as "\"new theme.tcss\"".
+    status = command(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--"] + (paths or ["."]), workspace)
+    if len(status) > 2 and status[2] != " ":
+        status = " " + status  # command() strips output, eating the space of a first " M a.py"
+    entries, described = iter(status.split("\0")), []
+    for entry in entries:
+        if len(entry) < 4:
+            continue
+        code, name = entry[:2], entry[3:]
+        if "R" in code or "C" in code:
+            next(entries, None)  # the source path of a rename or copy comes as its own field
+        kind = ("new" if "?" in code or "A" in code or "C" in code else "deleted" if "D" in code
+                else "renamed" if "R" in code else "modified")
+        described.append(f"{name} ({kind})")
+    return ", ".join(described) or "No changes"
 
 
 SKIPPED = "Verification skipped: {}. This draft PR carries no test signal; review the diff manually."
